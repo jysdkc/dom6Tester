@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import struct
 import subprocess
 import sys
 import tkinter as tk
@@ -69,14 +71,18 @@ TIMING_OPTIONS = [
     ('战斗后', 'after'),
 ]
 TIMING_KEYS = {'timing'}
+# The first report choice means "no battle report": copy the province's own
+# garrison or the units a scout report sighted there.
+NO_REPORT = '不拷贝战报，仅拷贝侦察报告或当前己方兵力'
+ADD_PICK_TEXT = '读取省份战报或侦察报告或当前己方兵力'
 # In battle-replay mode the source/nation/province fields are derived from the
 # selected report; hide them from the JSON "other" fallback section.
 HIDDEN_SOURCE_KEYS = {
-    ('arena', 'own_nation'), ('arena', 'enemy_nation'), ('arena', 'path'),
+    ('player', 'save'), ('player', 'path'), ('player', 'nation'),
     ('player', 'trn'), ('player', 'provinces'), ('player', 'timing'),
     ('source', 'trn'), ('source', 'provinces'), ('source', 'timing'),
-    ('enemy', 'path'), ('enemy', 'trn'), ('enemy', 'nation'),
-    ('enemy', 'provinces'), ('enemy', 'timing'),
+    ('enemy', 'save'), ('enemy', 'path'), ('enemy', 'nation'),
+    ('enemy', 'trn'), ('enemy', 'provinces'), ('enemy', 'timing'),
     # Legacy single shared battle block; the GUI now writes per-side keys.
     ('battle', 'trn'), ('battle', 'province'), ('battle', 'report'),
     ('battle', 'side'), ('battle', 'timing'),
@@ -134,6 +140,7 @@ class ArenaGui:
         self.root = root
         self.path = path
         self.raw = json.loads(path.read_text(encoding='utf-8'))
+        self._migrate_legacy_keys()
         self.fields: list[tuple[str | None, str, object]] = []
         self.vars: dict[tuple[str | None, str], tk.StringVar] = {}
         self.status = tk.StringVar()
@@ -197,23 +204,43 @@ class ArenaGui:
         canvas.update_idletasks()
         canvas.yview_moveto(0)
 
+    def _migrate_legacy_keys(self) -> None:
+        """Move arena.save/path/own_nation/enemy_nation into player/enemy.
+
+        Older configs stored the left save and both nation ids in ``arena``.
+        The new layout keeps them per-side (``player.save``, ``player.path``,
+        ``player.nation``, ``enemy.nation``).  This runs once at load time so
+        the rest of the GUI only deals with the new keys.
+        """
+        arena = self.raw.get('arena') or {}
+        player = self.raw.setdefault('player', {})
+        enemy = self.raw.setdefault('enemy', {})
+        for key in ('save', 'path'):
+            value = arena.pop(key, '')
+            if value and not player.get(key):
+                player[key] = value
+        own = arena.pop('own_nation', 0)
+        if own and not player.get('nation'):
+            player['nation'] = own
+        en = arena.pop('enemy_nation', 0)
+        if en and not enemy.get('nation'):
+            enemy['nation'] = en
+
     # -- layout ----------------------------------------------------------
     def _build_common(self, inner: ttk.Frame) -> None:
-        """Global options: game install, mods, arena map/name/era."""
-        arena = self.raw.get('arena') or {}
+        """Global options: only the debug mod variant is shown.
+
+        The source save (and with it the mods, map, name and era) is read per
+        side; those keys keep their config values untouched.
+        """
         frame = ttk.LabelFrame(inner, text='公共设置（新对局）',
                                padding=(10, 6))
         frame.pack(fill='x', pady=(0, 8))
-        for key in ('game_dir', 'mods', 'debug_mod'):
-            value = self.raw.get(key, '' if key == 'game_dir' else
-                                 ([] if key == 'mods' else DEBUG_MOD_OPTIONS[0][0]))
-            self._field(frame, None, key, value, self._desc(None, key),
-                        wrap=1120)
-            self.top_rendered.add(key)
-        for key, default in (('map', ''), ('name', ''), ('era', 2)):
-            self._field(frame, 'arena', key, arena.get(key, default),
-                        self._desc('arena', key), wrap=1120)
-            self.rendered.add(('arena', key))
+        key = 'debug_mod'
+        self._field(frame, None, key,
+                    self.raw.get(key, DEBUG_MOD_OPTIONS[0][0]),
+                    self._desc(None, key), wrap=1120)
+        self.top_rendered.add(key)
 
     def _build_sides(self, inner: ttk.Frame) -> None:
         cols = ttk.Frame(inner)
@@ -224,38 +251,58 @@ class ArenaGui:
         right = ttk.LabelFrame(cols, text='战斗方 2（右）', padding=(10, 6))
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 4))
         right.grid(row=0, column=1, sticky='nsew', padx=(4, 0))
-        self._battle_column(left, 'player', '左栏', ('arena', 'save'), 1)
+        self._battle_column(left, 'player', '左栏', ('player', 'save'), 1)
         self._battle_column(right, 'enemy', '右栏', ('enemy', 'save'), 5)
         self.rendered.update(HIDDEN_SOURCE_KEYS)
         for section in ('player', 'enemy'):
             self._refresh_trn_list(section, read=False)
-        for section in ('player', 'enemy'):
-            state = self.battle_state[section]
-            try:
-                province = int(state['province_var'].get() or 0)
-            except ValueError:
-                province = 0
-            if province > 0:
-                self.root.after(
-                    100, lambda s=section: self._read_battles(s))
+            # Start with an empty nation field: the saved value must not be
+            # applied unless the user picks it again in this launch.
+            self._load_nations_for_side(section, select=False)
 
     def _battle_column(self, parent: ttk.LabelFrame, section: str,
                        label: str, save_key: tuple[str, str],
                        default_start: int) -> None:
-        """One column: save -> province -> report/side -> timing -> extras."""
+        """One column: placement -> save -> province -> report/side -> timing
+        -> extras."""
         data = self.raw.get(section) or {}
         save_section, save_field = save_key
+        # Start every launch with an empty list: old picks stay in the config
+        # file until the user adds something and starts, but are not shown.
+        picks: list[dict] = []
         state: dict = {
             'section': section,
             'label': label,
             'reports': [],
             'report_map': {},
             'side_map': {},
-            'info': tk.StringVar(),
-            'summary': tk.StringVar(value='尚未选择战报'),
+            'picks': picks,
+            'province_list': [],
+            'loaded_province': 0,
             'last_trn': '',
+            'trn_raw': b'',
+            'info': tk.StringVar(),
+            'summary': tk.StringVar(value='尚未添加拷贝项'),
         }
         self.battle_state[section] = state
+
+        # Placement lives right under the column title on one row: the new
+        # game's capital and the province its army lands in.
+        placement = ttk.Frame(parent)
+        placement.pack(fill='x', pady=(0, 2))
+        placement.columnconfigure(0, weight=1, uniform='placement')
+        placement.columnconfigure(1, weight=1, uniform='placement')
+        for col, key, label_text in (
+                (0, 'start_province', '新局首都省份'),
+                (1, 'target_province', '新局军队落点省份')):
+            cell = ttk.Frame(placement)
+            cell.grid(row=0, column=col, sticky='ew',
+                      padx=(0, 4) if col == 0 else (4, 0))
+            self._field(cell, section, key,
+                        data.get(key, default_start),
+                        SIDE_HINTS.get(key, self._desc(section, key)),
+                        label=label_text, wrap=240)
+            self.rendered.add((section, key))
 
         save_label = ('1. 存档（留空 = 同左）' if section == 'enemy'
                       else '1. 存档')
@@ -305,7 +352,7 @@ class ArenaGui:
         state['trn_combo'] = trn_combo
         trn_combo.bind(
             '<<ComboboxSelected>>',
-            lambda e, s=section: self._read_battles(s))
+            lambda e, s=section: self._on_trn_selected(s))
         ttk.Button(
             row, text='刷新',
             command=lambda s=section: self._refresh_trn_list(s)).pack(
@@ -314,103 +361,180 @@ class ArenaGui:
             (section, 'battle_trn', lambda v=trn_var: v.get()))
         self.rendered.add((section, 'battle_trn'))
 
+        # Nation dropdown: lists every nation found in the selected .trn's
+        # pretender design array ("Pretenders of the World").  The user picks
+        # which nation this column copies; the id is stored in player.nation
+        # / enemy.nation.
+        box = ttk.Frame(parent)
+        box.pack(fill='x', pady=3)
+        ttk.Label(box, text='国家（从 trn 的伪神列表读取）',
+                  font=('', 9, 'bold')).pack(anchor='w')
+        ttk.Label(box, text='选择这一栏要拷贝的国家；留空 = 自动识别。',
+                  wraplength=500, justify='left',
+                  foreground='#666').pack(anchor='w')
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=(2, 0))
+        nation_var = tk.StringVar()
+        state['nation_var'] = nation_var
+        state['nation_map'] = {}
+        self.vars[(section, 'nation')] = nation_var
+        nation_combo = ttk.Combobox(
+            row, textvariable=nation_var, state='readonly', values=[],
+            height=24)
+        nation_combo.pack(side='left', fill='x', expand=True)
+        state['nation_combo'] = nation_combo
+        self.fields.append(
+            (section, 'nation',
+             lambda st=state: st['nation_map'].get(
+                 st['nation_var'].get(), 0)))
+        self.rendered.add((section, 'nation'))
+
+        # Incarnate-only blesses are mutually exclusive: keep them in the
+        # copied design (the pretender stays alive) or remove them from it.
+        mode_var = tk.StringVar(
+            value=arena_build.incarnate_bless_mode(data))
+        state['incarnate_var'] = mode_var
+        mode_box = ttk.Frame(box)
+        mode_box.pack(fill='x', pady=(4, 0))
+        ttk.Label(mode_box, text='incarnate only 祝福（二选一）',
+                  font=('', 9, 'bold')).pack(anchor='w')
+        ttk.Radiobutton(mode_box, text='强制生效（伪神保持存活）',
+                        value='active',
+                        variable=mode_var).pack(anchor='w')
+        ttk.Radiobutton(mode_box, text='强制不生效（从祝福设计里移除）',
+                        value='inactive',
+                        variable=mode_var).pack(anchor='w')
+        self.fields.append(
+            (section, 'incarnate_bless', lambda v=mode_var: v.get()))
+        self.rendered.add((section, 'incarnate_bless'))
+
         box = ttk.Frame(parent)
         box.pack(fill='x', pady=3)
         ttk.Label(box, text='2. 省份编号',
                   font=('', 9, 'bold')).pack(anchor='w')
-        desc = SIDE_HINTS['battle_province']
-        if desc:
-            ttk.Label(box, text=desc, wraplength=500, justify='left',
-                      foreground='#666').pack(anchor='w')
+        ttk.Label(box, text='可以填多个省份，用逗号或空格分隔；点“读取省份”后'
+                            '再从下面的下拉框选择要处理的省份。',
+                  wraplength=500, justify='left',
+                  foreground='#666').pack(anchor='w')
         row = ttk.Frame(box)
         row.pack(fill='x', pady=(2, 0))
-        province_var = tk.StringVar(
-            value=str(data.get('battle_province', 0)))
+        initial_province = str(data.get('battle_province') or '')
+        if picks and not initial_province:
+            initial_province = ', '.join(
+                str(p.get('province')) for p in picks if p.get('province'))
+        province_var = tk.StringVar(value=initial_province)
         state['province_var'] = province_var
         self.vars[(section, 'battle_province')] = province_var
         province_entry = ttk.Entry(row, textvariable=province_var)
         province_entry.pack(side='left', fill='x', expand=True)
         province_entry.bind(
-            '<Return>', lambda e, s=section: self._read_battles(s))
-        province_entry.bind(
-            '<FocusOut>', lambda e, s=section: self._read_battles(s))
-        self.fields.append(
-            (section, 'battle_province',
-             lambda v=province_var: _int_value(v, 'battle_province')))
+            '<Return>', lambda e, s=section: self._read_provinces(s))
+        ttk.Button(row, text='读取省份',
+                   command=lambda s=section: self._read_provinces(s)).pack(
+            side='left', padx=(6, 0))
         self.rendered.add((section, 'battle_province'))
 
         row = ttk.Frame(parent)
         row.pack(fill='x', pady=3)
-        ttk.Label(row, text='3. 具体战报 / 取哪一方',
+        ttk.Label(row, text='选择省份',
                   font=('', 9, 'bold')).pack(anchor='w')
-        desc = SIDE_HINTS['battle_report']
-        if desc:
-            ttk.Label(row, text=desc, wraplength=500, justify='left',
-                      foreground='#666').pack(anchor='w')
-        report_var = tk.StringVar()
+        province_combo = ttk.Combobox(
+            row, textvariable=tk.StringVar(), state='disabled', values=[])
+        province_combo.pack(fill='x', pady=(2, 0))
+        state['province_combo'] = province_combo
+        province_combo.bind(
+            '<<ComboboxSelected>>',
+            lambda e, s=section: self._on_province_selected(s))
+
+        box = ttk.Frame(parent)
+        box.pack(fill='x', pady=3)
+        ttk.Label(box, text='3. 具体战报 / 取哪一方',
+                  font=('', 9, 'bold')).pack(anchor='w')
+        ttk.Label(box, text='先选择省份：有战报时选一场，或选默认项拷贝侦察报告/'
+                            '当前己方兵力。',
+                  wraplength=500, justify='left',
+                  foreground='#666').pack(anchor='w')
+        report_var = tk.StringVar(value=NO_REPORT)
         state['report_var'] = report_var
         report_combo = ttk.Combobox(
-            row, textvariable=report_var, state='readonly', values=[])
+            box, textvariable=report_var, state='disabled',
+            values=[NO_REPORT])
         report_combo.pack(fill='x', pady=(2, 0))
         state['report_combo'] = report_combo
         report_combo.bind(
             '<<ComboboxSelected>>',
             lambda e, s=section: self._update_battle_side(s))
-        self.fields.append(
-            (section, 'battle_report',
-             lambda st=state: st['report_map'].get(
-                 st['report_var'].get(), 0)))
-        self.rendered.add((section, 'battle_report'))
 
         side_var = tk.StringVar()
         state['side_var'] = side_var
         side_combo = ttk.Combobox(
-            row, textvariable=side_var, state='readonly', values=[])
+            box, textvariable=side_var, state='disabled', values=[])
         side_combo.pack(fill='x', pady=(2, 0))
-        ttk.Label(row, text=SIDE_HINTS['battle_side'], wraplength=500,
-                  justify='left', foreground='#666').pack(anchor='w')
         state['side_combo'] = side_combo
         side_combo.bind(
             '<<ComboboxSelected>>',
-            lambda e, s=section: self._set_battle_summary(s))
-        self.fields.append(
-            (section, 'battle_side',
-             lambda st=state: st['side_map'].get(
-                 st['side_var'].get(), 'attacker')))
-        self.rendered.add((section, 'battle_side'))
+            lambda e, s=section: self._on_side_selected(s))
+        ttk.Label(box, text='读取省份省份后才可以选择拷贝',
+                  wraplength=500, justify='left',
+                  foreground='#666').pack(anchor='w')
+
+        add_row = ttk.Frame(box)
+        add_row.pack(fill='x', pady=(4, 2))
+        add_button = ttk.Button(
+            add_row, text=ADD_PICK_TEXT, state='disabled',
+            command=lambda s=section: self._add_pick(s))
+        add_button.pack(anchor='w')
+        state['add_button'] = add_button
+
+        list_box = ttk.Frame(box)
+        list_box.pack(fill='x', pady=(4, 0))
+        ttk.Label(list_box, text='已添加的拷贝项',
+                  font=('', 9, 'bold')).pack(anchor='w')
+        text_row = ttk.Frame(list_box)
+        text_row.pack(fill='x', pady=(2, 0))
+        # A Listbox's selection band spans the whole row, unlike a Text tag
+        # which only covers the characters.
+        pick_text = tk.Listbox(
+            text_row, height=5, selectmode='browse', activestyle='none',
+            exportselection=False, selectbackground='#cfe8ff',
+            selectforeground='#1a1a1a')
+        pick_bar = ttk.Scrollbar(text_row, orient='vertical',
+                                 command=pick_text.yview)
+        pick_text.configure(yscrollcommand=pick_bar.set)
+        pick_text.pack(side='left', fill='both', expand=True)
+        pick_bar.pack(side='right', fill='y')
+        pick_text.bind(
+            '<<ListboxSelect>>',
+            lambda e, s=section: self._on_pick_selected(s))
+        state['pick_text'] = pick_text
+        state['selected_pick'] = None
+        del_row = ttk.Frame(list_box)
+        del_row.pack(fill='x', pady=(3, 0))
+        ttk.Button(del_row, text='删除选中项',
+                   command=lambda s=section: self._delete_pick(s)).pack(
+            fill='x')
+        ttk.Label(del_row, text='先在列表里点一行选中，再点删除。',
+                  foreground='#666').pack(anchor='w', pady=(2, 0))
+        self._rebuild_pick_lines(section)
+
+        ttk.Label(box, textvariable=state['info'], foreground='#1a7f37',
+                  wraplength=500, justify='left').pack(
+            anchor='w', pady=(4, 0))
 
         self._field(parent, section, 'battle_timing',
                     data.get('battle_timing', 'before'),
                     SIDE_HINTS['battle_timing'],
                     label='4. 战斗前 / 战斗后', wrap=500)
         self.rendered.add((section, 'battle_timing'))
+        self._side_fields(parent, section)
 
-        bar = ttk.Frame(parent)
-        bar.pack(fill='x', pady=(4, 0))
-        ttk.Button(bar, text='读取本栏战报',
-                   command=lambda s=section: self._read_battles(s)).pack(
-            side='left')
-        ttk.Label(bar, textvariable=state['info'], foreground='#1a7f37',
-                  wraplength=360, justify='left').pack(
-            side='left', padx=6)
-
-        ttk.Label(parent, textvariable=state['summary'], wraplength=500,
-                  justify='left', foreground='#333').pack(
-            anchor='w', pady=(6, 4))
-        self._side_fields(parent, section, default_start)
-
-    def _side_fields(self, parent: ttk.LabelFrame, section: str,
-                     default_start: int) -> None:
+    def _side_fields(self, parent: ttk.LabelFrame, section: str) -> None:
         data = self.raw.get(section) or {}
         rows = [
             (section, 'pretender', '伪神（可选）',
              data.get('pretender', {})),
             (section, 'extra_units', '额外单位',
              data.get('extra_units', [])),
-            (section, 'start_province', '新局首都省份',
-             data.get('start_province', default_start)),
-            (section, 'target_province', '新局军队落点省份',
-             data.get('target_province', default_start)),
         ]
         for sec, key, label, value in rows:
             self._field(parent, sec, key, value,
@@ -441,9 +565,9 @@ class ArenaGui:
         return {'save': name, 'path': value}
 
     def _save_dir_for(self, section: str) -> Path:
-        source = self._save_source('enemy' if section == 'enemy' else 'arena')
+        source = self._save_source(section)
         if section == 'enemy' and not source['save'] and not source['path']:
-            source = self._save_source('arena')
+            source = self._save_source('player')
         if not source['save'] and not source['path']:
             raise ValueError('请先选择存档')
         return arena_build._source_dir(source)
@@ -487,125 +611,440 @@ class ArenaGui:
                       if save_dir is not None else '')
             state['trn_var'].set(chosen)
         if read:
-            try:
-                province = int(state['province_var'].get() or 0)
-            except ValueError:
-                province = 0
-            if province > 0:
-                self._read_battles(section)
+            self._reset_pick_ui(section)
+            self._load_nations_for_side(section)
             if section == 'player' and not self._value('enemy', 'save'):
-                self._refresh_trn_list('enemy')
+                self._refresh_trn_list('enemy', read=False)
+                self._load_nations_for_side('enemy')
 
-    def _read_battles(self, section: str) -> None:
+    def _reset_pick_ui(self, section: str) -> None:
+        """Back to the initial disabled state after the save/.trn changes."""
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        state['province_list'] = []
+        state['loaded_province'] = 0
+        state['province_combo']['values'] = []
+        state['province_combo'].set('')
+        state['province_combo'].configure(state='disabled')
+        state['reports'] = []
+        state['report_map'] = {NO_REPORT: -1}
+        state['report_combo']['values'] = [NO_REPORT]
+        state['report_var'].set(NO_REPORT)
+        state['report_combo'].configure(state='disabled')
+        state['side_map'] = {}
+        state['side_combo']['values'] = []
+        state['side_var'].set('')
+        state['side_combo'].configure(state='disabled')
+        state['add_button'].configure(state='disabled')
+        state['info'].set('')
+
+    def _on_trn_selected(self, section: str) -> None:
+        """A new .trn was picked: refresh nations, reset the province UI."""
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        self._reset_pick_ui(section)
+        self._load_nations_for_side(section)
+
+    def _load_nations_for_side(self, section: str,
+                               select: bool = True) -> None:
+        """Fill the nation dropdown without requiring a province selection."""
         state = self.battle_state.get(section)
         if state is None:
             return
         try:
-            province = _int_value(
-                state['province_var'], 'battle_province')
-        except ValueError as exc:
-            state['info'].set(f'省份读取失败：{exc}')
-            return
-        if province <= 0:
-            state['reports'] = []
-            state['report_map'] = {}
-            state['report_combo']['values'] = []
-            state['report_var'].set('')
-            state['side_map'] = {}
-            state['side_combo']['values'] = []
-            state['side_var'].set('')
-            state['info'].set('请填写省份编号')
-            self._set_battle_summary(section)
-            return
-        try:
             save_dir = self._save_dir_for(section)
             if not save_dir.is_dir():
-                raise FileNotFoundError(f'存档不存在：{save_dir}')
-            trn = self._value(section, 'battle_trn')
+                return
             trn_path = arena_build._battle_observer_trn(
-                save_dir, {'trn': trn})
+                save_dir, {'trn': self._value(section, 'battle_trn')})
             state['last_trn'] = trn_path.name
-            trn_parse.set_map_provinces(trn_parse.map_provinces(save_dir))
-            raw = trn_path.read_bytes()
+            state['trn_raw'] = trn_path.read_bytes()
+            self._refresh_nations(section, state['trn_raw'], select)
+        except Exception:
+            pass
+
+    def _read_provinces(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        try:
+            provinces = _province_list(state['province_var'].get())
+        except ValueError as exc:
+            messagebox.showwarning('省份编号有误', str(exc), parent=self.root)
+            return
+        if not provinces:
+            messagebox.showwarning(
+                '缺少省份', '请先在“2. 省份编号”中输入至少一个省份。',
+                parent=self.root)
+            return
+        state['province_list'] = provinces
+        state['province_var'].set(', '.join(str(p) for p in provinces))
+        state['province_combo']['values'] = [str(p) for p in provinces]
+        state['province_combo'].configure(state='readonly')
+        state['province_combo'].set(str(provinces[0]))
+        self._on_province_selected(section)
+
+    def _load_trn_raw(self, section: str) -> bytes:
+        state = self.battle_state[section]
+        save_dir = self._save_dir_for(section)
+        if not save_dir.is_dir():
+            raise FileNotFoundError(f'存档不存在：{save_dir}')
+        trn_path = arena_build._battle_observer_trn(
+            save_dir, {'trn': self._value(section, 'battle_trn')})
+        state['last_trn'] = trn_path.name
+        trn_parse.set_map_provinces(trn_parse.map_provinces(save_dir))
+        state['trn_raw'] = trn_path.read_bytes()
+        return state['trn_raw']
+
+    def _on_province_selected(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        text = state['province_combo'].get().strip()
+        try:
+            province = int(text)
+        except ValueError:
+            return
+        if province <= 0:
+            return
+        state['loaded_province'] = province
+        raw = b''
+        reports = []
+        try:
+            raw = self._load_trn_raw(section)
+            self._refresh_nations(section, raw)
             reports = trn_parse.battle_reports(raw, province)
-            if not reports:
-                raise ValueError(
-                    f'{trn_path.name} 的省份 {province} 没有战报')
-            state['reports'] = reports
-            state['report_map'] = {}
-            labels = []
-            for i, rep in enumerate(reports):
-                label = (f'{i}: 攻方 {self._nat_name(rep["attacker"])}'
-                         f' vs 守方 {self._nat_name(rep["defender"])}')
-                labels.append(label)
-                state['report_map'][label] = i
-            state['report_combo']['values'] = labels
-            current = state['report_map'].get(state['report_var'].get())
-            if current is None:
-                try:
-                    current = int(
-                        (self.raw.get(section) or {}).get(
-                            'battle_report') or 0)
-                except (TypeError, ValueError):
-                    current = 0
-            if not 0 <= current < len(labels):
-                current = 0
-            state['report_var'].set(labels[current])
-            state['info'].set(
-                f'{trn_path.name} 省 {province}：{len(reports)} 场战斗')
-            self._update_battle_side(section)
         except Exception as exc:
-            state['reports'] = []
-            state['report_map'] = {}
-            state['report_combo']['values'] = []
-            state['report_var'].set('')
-            state['side_map'] = {}
-            state['side_combo']['values'] = []
-            state['side_var'].set('')
-            state['info'].set(f'读取失败：{exc}')
-            self._set_battle_summary(section)
+            state['info'].set(f'读取战报失败：{exc}')
+        state['reports'] = reports
+        state['report_map'] = {NO_REPORT: -1}
+        labels = [NO_REPORT]
+        for i, rep in enumerate(reports):
+            label = (f'{i}: 攻方 {self._nat_name(rep["attacker"])}'
+                     f' vs 守方 {self._nat_name(rep["defender"])}'
+                     f'  [{_report_tag(raw, rep)}]')
+            labels.append(label)
+            state['report_map'][label] = i
+        state['report_combo']['values'] = labels
+        state['report_combo'].configure(state='readonly')
+        state['report_var'].set(NO_REPORT)
+        state['side_map'] = {}
+        state['side_combo']['values'] = []
+        state['side_var'].set('')
+        state['side_combo'].configure(state='disabled')
+        state['add_button'].configure(state='normal')
+        if reports:
+            state['info'].set(
+                f'{state["last_trn"]} 省 {province}：{len(reports)} 场战报')
+        else:
+            state['info'].set(
+                f'{state["last_trn"]} 省 {province}：没有战报，'
+                f'可拷贝侦察报告或当前己方兵力')
+
+    def _refresh_nations(self, section: str, raw: bytes,
+                         select: bool = True) -> None:
+        """Populate the nation dropdown from the trn's pretender designs.
+
+        The design array ("Pretenders of the World") holds one record per
+        nation in the game.  Each record carries the nation id and the god
+        name; the label shows the nation name from data/nations.csv.
+
+        ``select=False`` fills the list but leaves the field blank: the GUI
+        start uses it so a stale nation from the config is never preselected.
+        """
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        try:
+            _, _, records = arena_build._design_array(raw)
+        except Exception:
+            records = []
+        options: list[tuple[str, int]] = []
+        for rec in records:
+            # A nation with no pretender design (empty god name) is not in
+            # this game; skip it so the dropdown only lists real opponents.
+            if not rec['god'].strip():
+                continue
+            nid = rec['nation']
+            nat = gamedata.nations().get(nid)
+            label = (f'{_nation_label(nat)}: {rec["god"]}' if nat
+                     else f'#{nid}: {rec["god"]}')
+            options.append((label, nid))
+        labels = [label for label, _ in options]
+        state['nation_map'] = dict(options)
+        state['nation_combo']['values'] = labels
+        if not select:
+            state['nation_var'].set('')
+            return
+        # Keep the previously configured nation if it is still present.
+        current_id = int((self.raw.get(section) or {}).get('nation') or 0)
+        current = next((label for label, nid in options if nid == current_id),
+                       None)
+        if current is None and current_id:
+            # Mod nation unknown to gamedata: show the raw id.
+            current = f'#{current_id}'
+            if current not in state['nation_map']:
+                labels.insert(0, current)
+                state['nation_map'][current] = current_id
+        if current:
+            state['nation_var'].set(current)
+        elif labels:
+            state['nation_var'].set(labels[0])
+        else:
+            state['nation_var'].set('')
 
     def _update_battle_side(self, section: str) -> None:
         state = self.battle_state.get(section)
         if state is None:
             return
         index = state['report_map'].get(state['report_var'].get())
-        if index is None or not state['reports']:
+        if index is None or index < 0 or not state['reports']:
+            state['side_map'] = {}
+            state['side_combo']['values'] = []
+            state['side_var'].set('')
+            state['side_combo'].configure(state='disabled')
             return
         rep = state['reports'][index]
         labels = [f'攻方：{self._nat_name(rep["attacker"])}',
                   f'守方：{self._nat_name(rep["defender"])}']
-        # The displayed nation changes between reports. Preserve the role
-        # selected in this session before replacing the old labels.
         current = state['side_map'].get(state['side_var'].get())
         state['side_map'] = {
             labels[0]: 'attacker', labels[1]: 'defender'}
         state['side_combo']['values'] = labels
+        state['side_combo'].configure(state='readonly')
         if current is None:
             current = str(
                 (self.raw.get(section) or {}).get('battle_side')
                 or 'attacker')
         state['side_var'].set(
             labels[1] if current == 'defender' else labels[0])
-        self._set_battle_summary(section)
+        self._on_side_selected(section)
 
-    def _set_battle_summary(self, section: str) -> None:
+    def _on_side_selected(self, section: str) -> None:
         state = self.battle_state.get(section)
         if state is None:
             return
         index = state['report_map'].get(state['report_var'].get())
-        if index is None or not state['reports']:
-            state['summary'].set('尚未选择战报')
+        if index is None or index < 0 or not state['reports']:
+            return
+        side = state['side_map'].get(state['side_var'].get())
+        if side not in ('attacker', 'defender'):
             return
         rep = state['reports'][index]
-        side = state['side_map'].get(state['side_var'].get(), 'attacker')
-        province = state['province_var'].get().strip()
-        trn_name = state['last_trn'] or '?'
-        side_text = '攻方' if side == 'attacker' else '守方'
-        state['summary'].set(
-            f'国家：{self._nat_name(rep[side])}\n'
-            f'阵营：{side_text}\n'
-            f'来源：{trn_name} 省 {province}')
+        self._sync_nation(section, rep[side])
+
+    def _sync_nation(self, section: str, nation_id: int) -> None:
+        """Make the nation dropdown show the nation a battle side copies."""
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        label = next((text for text, nid in state['nation_map'].items()
+                      if nid == nation_id), None)
+        if label is None:
+            label = f'#{nation_id}'
+            state['nation_map'][label] = nation_id
+            values = list(state['nation_combo']['values'])
+            if label not in values:
+                values.append(label)
+                state['nation_combo']['values'] = values
+        state['nation_var'].set(label)
+        self.raw.setdefault(section, {})['nation'] = nation_id
+
+    def _timing_value(self, section: str) -> str:
+        var = self.vars.get((section, 'battle_timing'))
+        text = var.get() if var is not None else TIMING_OPTIONS[0][0]
+        return dict(TIMING_OPTIONS).get(text, 'before')
+
+    def _add_pick(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        value = state['province_combo'].get().strip()
+        if not value:
+            messagebox.showwarning(
+                '请选择省份', '请先点“读取省份”，再从下拉框选择一个省份。',
+                parent=self.root)
+            return
+        try:
+            province = int(value)
+        except ValueError:
+            messagebox.showwarning('省份有误', f'省份编号 {value!r} 不是整数。',
+                                   parent=self.root)
+            return
+        if state['loaded_province'] != province:
+            self._on_province_selected(section)
+        timing = self._timing_value(section)
+        label = state['report_var'].get()
+        index = state['report_map'].get(label)
+        if index is not None and index >= 0 and state['reports']:
+            side = state['side_map'].get(state['side_var'].get())
+            if side not in ('attacker', 'defender'):
+                messagebox.showwarning(
+                    '请选择阵营', '请选择这一栏要拷贝攻方还是守方。',
+                    parent=self.root)
+                return
+            rep = state['reports'][index]
+            chosen = rep[side]
+            pick = {
+                'kind': 'battle', 'province': province,
+                'attacker': rep['attacker'], 'defender': rep['defender'],
+                'copy': side, 'seq': index, 'timing': {chosen: timing},
+            }
+            line = (f'{self._nat_name(rep["attacker"])} vs '
+                    f'{self._nat_name(rep["defender"])} copy '
+                    f'{self._nat_name(chosen)} province {province}')
+            self._sync_nation(section, chosen)
+        else:
+            nation = state['nation_map'].get(state['nation_var'].get())
+            if not nation:
+                messagebox.showwarning(
+                    '请选择国家', '请先在“国家”下拉框选择这一栏的国家。',
+                    parent=self.root)
+                return
+            try:
+                raw = state['trn_raw'] or self._load_trn_raw(section)
+            except Exception as exc:
+                messagebox.showerror('读取失败', str(exc), parent=self.root)
+                return
+            own = any(r['nation'] == nation and r['province'] == province
+                      for r in trn_parse.current_unit_records(raw))
+            if own:
+                pick = {'kind': 'own', 'province': province,
+                        'copy': 'own', 'nation': nation}
+                line = f'{self._nat_name(nation)} province {province}'
+            else:
+                report = trn_parse.scout_report(raw, province)
+                visible = any(r['province'] == province
+                              for r in trn_parse.current_unit_records(raw))
+                if not (report.units or report.total or visible):
+                    messagebox.showwarning(
+                        '没有可拷贝的兵力',
+                        f'省份 {province} 没有己方单位，也没有侦察报告。',
+                        parent=self.root)
+                    return
+                pick = {'kind': 'scout', 'province': province,
+                        'copy': 'scout', 'nation': nation}
+                line = f'scout report province {province}'
+        for old in state['picks']:
+            if int(old.get('province') or 0) != province:
+                continue
+            old_kind = str(old.get('kind') or old.get('copy')).lower()
+            if pick['kind'] == 'battle':
+                if old_kind in ('own', 'scout'):
+                    messagebox.showinfo(
+                        '已存在',
+                        f'省份 {province} 已作为己方/侦察兵力添加，'
+                        f'战报不会再拷贝该省的当前兵力。',
+                        parent=self.root)
+                    return
+                if (old_kind in ('battle', 'attacker', 'defender')
+                        and int(old.get('seq') or 0) == index
+                        and old.get('copy') == pick['copy']):
+                    messagebox.showinfo('已存在', '这个战报已经添加过了。',
+                                        parent=self.root)
+                    return
+            elif old_kind in ('own', 'scout'):
+                messagebox.showinfo(
+                    '已存在', f'省份 {province} 已经添加过了。',
+                    parent=self.root)
+                return
+            else:
+                messagebox.showinfo(
+                    '已存在',
+                    f'省份 {province} 已有战报拷贝项；同一省份不会再拷贝'
+                    f'侦察报告或当前兵力。', parent=self.root)
+                return
+        state['picks'].append(pick)
+        state['selected_pick'] = len(state['picks']) - 1
+        self._rebuild_pick_lines(section)
+        self._write_picks_to_raw(section, timing)
+        state['info'].set(f'已添加：{line}')
+
+    def _on_pick_selected(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        selection = state['pick_text'].curselection()
+        if selection and 0 <= int(selection[0]) < len(state['picks']):
+            index = int(selection[0])
+            state['selected_pick'] = index
+            state['info'].set(f'已选中第 {index + 1} 项')
+        else:
+            state['selected_pick'] = None
+
+    def _delete_pick(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None:
+            return
+        index = state.get('selected_pick')
+        if index is None or not 0 <= index < len(state['picks']):
+            messagebox.showinfo(
+                '未选择', '请先在“已添加的拷贝项”里点击要删除的一行。',
+                parent=self.root)
+            return
+        removed = state['picks'].pop(index)
+        state['selected_pick'] = None
+        self._rebuild_pick_lines(section)
+        self._write_picks_to_raw(section, self._timing_value(section))
+        state['info'].set(f'已删除：{self._pick_line(removed, state)}')
+
+    def _write_picks_to_raw(self, section: str, timing: str) -> None:
+        """Mirror the display list into the config being edited."""
+        state = self.battle_state[section]
+        picks = [dict(p) for p in state['picks']]
+        side = self.raw.setdefault(section, {})
+        side['_battle_report_picks'] = picks
+        side['provinces'] = sorted({int(p['province']) for p in picks})
+        side['_picks_ui'] = True
+        if picks:
+            side['battle_province'] = int(picks[0]['province'])
+        battle = [p for p in picks
+                  if str(p.get('kind') or '').lower() == 'battle']
+        if battle:
+            side['battle_report'] = int(battle[-1].get('seq') or 0)
+            side['battle_side'] = str(battle[-1].get('copy') or 'attacker')
+        side['battle_timing'] = timing
+        self.rendered.update({(section, '_battle_report_picks'),
+                              (section, '_picks_ui'),
+                              (section, 'provinces')})
+
+    def _rebuild_pick_lines(self, section: str) -> None:
+        state = self.battle_state.get(section)
+        if state is None or 'pick_text' not in state:
+            return
+        widget = state['pick_text']
+        widget.delete(0, 'end')
+        for pick in state['picks']:
+            widget.insert('end', self._pick_line(pick, state))
+        selected = state.get('selected_pick')
+        widget.selection_clear(0, 'end')
+        if selected is not None and 0 <= selected < len(state['picks']):
+            widget.selection_set(selected)
+            widget.activate(selected)
+            widget.see(selected)
+        else:
+            state['selected_pick'] = None
+
+    def _pick_line(self, pick: dict, state: dict) -> str:
+        try:
+            province = int(pick.get('province') or 0)
+        except (TypeError, ValueError):
+            province = pick.get('province')
+        copy = str(pick.get('copy') or '').lower()
+        kind = str(pick.get('kind') or '').lower()
+        if kind == 'own' or copy == 'own':
+            nation = pick.get('nation') or state['nation_map'].get(
+                state['nation_var'].get(), 0)
+            return f'{self._nat_name(nation)} province {province}'
+        if kind == 'scout' or copy == 'scout':
+            return f'scout report province {province}'
+        attacker = pick.get('attacker')
+        defender = pick.get('defender')
+        chosen = attacker if copy == 'attacker' else defender
+        return (f'{self._nat_name(attacker)} vs {self._nat_name(defender)} '
+                f'copy {self._nat_name(chosen)} province {province}')
 
     def _build_others(self, inner: ttk.Frame) -> None:
         """Keep any key the fixed layout does not know about editable."""
@@ -812,9 +1251,15 @@ class ArenaGui:
     def _pick_save(self, var: tk.StringVar) -> None:
         start = config.saved_games_dir()
         current = var.get().strip()
-        initial = start / current if current and (start / current).is_dir() else start
+        # Open at the folder that CONTAINS the current save: a bare save name
+        # sits directly under savedgames (so its parent is savedgames), and an
+        # external save path opens at its own parent.
+        if current and Path(current).is_absolute():
+            initial = Path(current).parent
+        else:
+            initial = start
         if not initial.is_dir():
-            initial = config.APP_DIR
+            initial = start if start.is_dir() else config.APP_DIR
         chosen = filedialog.askdirectory(initialdir=str(initial),
                                          title='选择要拷贝的存档文件夹')
         if chosen:
@@ -859,24 +1304,52 @@ class ArenaGui:
                 cfg[key] = value
             else:
                 cfg.setdefault(section, {})[key] = value
-        # Two independent battle selections: each column supplies one nation.
-        arena = cfg.setdefault('arena', {})
-        arena.update(self._save_source('arena'))
+        # The old boolean toggle was replaced by the two-way incarnate_bless
+        # key written above; drop it so the config keeps one source of truth.
+        for section in ('player', 'enemy'):
+            cfg.get(section, {}).pop('force_incarnate_bless', None)
+        # Each column supplies its own nation and its own mixed pick list.
+        player = cfg.setdefault('player', {})
+        player.update(self._save_source('player'))
         enemy = cfg.setdefault('enemy', {})
         right_source = self._save_source('enemy')
         enemy.update(right_source)
-        # A previous build's derived turn must not override a cleared source.
-        enemy['trn'] = ''
-        if not (arena.get('save') or '').strip() \
-                and not (arena.get('path') or '').strip():
+        if not (player.get('save') or '').strip() \
+                and not (player.get('path') or '').strip():
             raise ValueError('左栏请先选择存档')
         for section, label in (('player', '左栏'), ('enemy', '右栏')):
+            side = cfg.setdefault(section, {})
             state = self.battle_state.get(section) or {}
-            if not state.get('reports') or state['report_map'].get(
-                    state['report_var'].get()) is None:
-                raise ValueError(f'{label}：请先读取战报并选择一场')
-        if not arena_build._apply_side_battles(cfg):
-            raise ValueError('左右两栏都要填写省份编号并选择战报')
+            picks = [dict(p) for p in state.get('picks') or []]
+            if not picks:
+                raise ValueError(
+                    f'{label}：请先在“2. 省份编号”里读取省份，再添加至少一个'
+                    f'拷贝项（战报、侦察报告或当前己方兵力）')
+            timing = self._timing_value(section)
+            for pick in picks:
+                kind = str(pick.get('kind') or '').lower()
+                if kind != 'battle':
+                    continue
+                copy = str(pick.get('copy') or '').lower()
+                chosen = (pick.get('attacker') if copy == 'attacker'
+                          else pick.get('defender'))
+                if chosen is not None:
+                    pick['timing'] = {int(chosen): timing}
+            side['_battle_report_picks'] = picks
+            side['provinces'] = sorted({int(p['province']) for p in picks})
+            side['_picks_ui'] = True
+            side['battle_province'] = int(picks[0]['province'])
+            battle = [p for p in picks
+                      if str(p.get('kind') or '').lower() == 'battle']
+            if battle:
+                side['battle_report'] = int(battle[-1].get('seq') or 0)
+                side['battle_side'] = str(battle[-1].get('copy') or 'attacker')
+            side['battle_timing'] = timing
+            # The window's .trn field is authoritative; a stale turn derived
+            # by a previous build must not win over it.
+            side['trn'] = ''
+        if not arena_build._apply_side_picks(cfg):
+            raise ValueError('两栏都要添加拷贝项')
         # The builder expands "same as left" for this run. Keep the user's
         # blank selection so the right column still follows future changes.
         enemy.update(right_source)
@@ -899,10 +1372,10 @@ class ArenaGui:
         # "same save as the left", and writing the left name into it would
         # switch a single-save config into cross-save mode.
         for key in ('save', 'path'):
-            left_value = cfg.get('arena', {}).get(key)
+            left_value = cfg.get('player', {}).get(key)
             right_value = cfg.get('enemy', {}).get(key)
             if _is_empty(left_value) and not _is_empty(right_value):
-                cfg.setdefault('arena', {})[key] = json.loads(
+                cfg.setdefault('player', {})[key] = json.loads(
                     json.dumps(right_value))
         pairs = [
             ((left, 'provinces'), ('enemy', 'provinces')),
@@ -938,6 +1411,7 @@ class ArenaGui:
     def launch(self) -> None:
         try:
             if not self.save(quiet=True):
+                self.status.set('保存配置失败，请检查配置。')
                 return
             kwargs = {'cwd': str(config.APP_DIR)}
             if config.FROZEN:
@@ -955,7 +1429,7 @@ class ArenaGui:
                        '--build', str(self.path), '--keep-open']
             if sys.platform == 'win32':
                 kwargs['creationflags'] = subprocess.CREATE_NEW_CONSOLE
-            subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(cmd, **kwargs)
         except Exception as exc:                       # surfaced, never silent
             messagebox.showerror('无法启动', str(exc), parent=self.root)
             self.status.set('启动失败，见弹窗。')
@@ -975,6 +1449,34 @@ def _console_python() -> str:
         if plain.is_file():
             return str(plain)
     return str(exe)
+
+
+def _report_tag(raw: bytes, report: dict) -> str:
+    """``battle`` or ``assassinate`` from the VCR block (word at +31)."""
+    try:
+        if struct.unpack_from('<I', raw, report['vcr'] + 31)[0] == 1:
+            return 'assassinate'
+    except Exception:
+        pass
+    return 'battle'
+
+
+def _province_list(text: str) -> list[int]:
+    """Parse ``"61, 62 63"`` (commas/semicolons/spaces) into unique ids."""
+    out: list[int] = []
+    for part in re.split(r'[,;\s]+', text.strip()):
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            raise ValueError(
+                f'省份编号需要整数，当前是 {part!r}') from None
+        if value <= 0:
+            raise ValueError(f'省份编号必须大于 0，当前是 {value}')
+        if value not in out:
+            out.append(value)
+    return out
 
 
 def _int_value(var: tk.StringVar, key: str) -> int:

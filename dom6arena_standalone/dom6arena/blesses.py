@@ -206,3 +206,12 @@ def describe(ids) -> str:
     for bless_id, n in counts.items():
         parts.append(label(bless_id) + (f' x{n}' if n > 1 else ''))
     return ', '.join(parts)
+
+
+def is_incarnate(bless_id: int) -> bool:
+    """Whether a bless id is tagged ``incarnate`` in :data:`BLESS_INFO`.
+
+    Those effects only apply while the pretender is physically present.
+    """
+    info = BLESS_INFO.get(bless_id)
+    return info is not None and 'incarnate' in info[4].split()
