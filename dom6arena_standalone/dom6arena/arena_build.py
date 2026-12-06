@@ -1154,6 +1154,21 @@ def _com_record(comid: int, name: str, uid: int, squads: list[int],
             + struct.pack('<I', uid) + struct.pack('<5I', *slots) + bytes(body))
 
 
+def _claim_com(reserved: set[int], auid: int, who) -> None:
+    """Reserve one arena unit id for exactly one com record.
+
+    The host identifies a commander by the unit id stored in its com record,
+    never by its name (two commanders may share a name), and aborts the whole
+    save with "bc: twin commanders" when two com records point at one unit.
+    Checking the id turns that into a clear build error.
+    """
+    if auid in reserved:
+        raise RuntimeError(
+            f'commander {who} would get a second com record on arena unit '
+            f'{auid}; the host rejects that with "bc: twin commanders"')
+    reserved.add(auid)
+
+
 def _write_arena_h2(path: Path, god_name: str, god_uid: int, god_tail: bytes,
                     commanders: list[tuple[int, str, int, list[int], bytes]]
                     ) -> None:
@@ -3156,6 +3171,14 @@ def _report_details(raw: bytes, entries, side: str) -> tuple[list[int], list[dic
                     if pool and (t not in commander_types or side == 'own'):
                         uid = pool.pop(0)
                         vcr_used.add(uid)
+                        # The same commander must not also be taken from the
+                        # spare com pool below: it would produce two com
+                        # records pointing at one unit, which the host
+                        # rejects with "bc: twin commanders" (Dryops, MA
+                        # Phlegra's 6th Oppressor, was copied twice).
+                        for bucket in spare_by_type.values():
+                            bucket[:] = [c for c in bucket
+                                         if c['uid'] != uid]
                         detailed.append({
                             'uid': uid, 'type': t, 'province': prov,
                             'nation': side_nat, 'pos': None,
@@ -5891,7 +5914,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                           'auid': auid, 'com': com, 'prov': cmdr_prov,
                           'type': cmdr_type, 'groups': groups,
                           'tail': bytes(tail)})
-            reserved.add(auid)
+            _claim_com(reserved, auid, r['uid'])
             if cmdr_counts.get(r['type'], 0) > 0:
                 cmdr_counts[r['type']] -= 1
 
@@ -6117,7 +6140,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                                             keep_layout=True)))
             enemy_h2_cmdrs.append((comid, com['name'], auid, slots,
                                    bytes(tail)))
-            reserved.add(auid)
+            _claim_com(reserved, auid, r['uid'])
             copied += 1
             unit = gamedata.units().get(r['type'])
             print(f'  enemy commander "{com["name"]}" '
@@ -6220,7 +6243,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                                             keep_layout=True)))
             enemy_h2_cmdrs.append((comid, com['name'], auid, slots,
                                    bytes(tail)))
-            reserved.add(auid)
+            _claim_com(reserved, auid, uid)
             copied_visible += 1
             unit = gamedata.units().get(cmdr['id'])
             print(f'  enemy province commander "{com["name"]}" '
@@ -6279,7 +6302,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                                             bytes(tail))))
             extra_h2[side].append((comid, spec['name'], auid, [],
                                    bytes(tail)))
-            reserved.add(auid)
+            _claim_com(reserved, auid, spec['label'])
             print(f'  {side} extra commander "{spec["name"]}" '
                   f'(id {spec["id"]}) as com {comid}: '
                   f'paths {_path_text(spec["paths"])}')
@@ -6497,7 +6520,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                                 _com_record(comid, com['name'], auid,
                                             slots, bytes(tail),
                                             keep_layout=True)))
-            reserved.add(auid)
+            _claim_com(reserved, auid, r['uid'])
             extra_h2['player'].append(
                 (comid, com['name'], auid, slots, bytes(tail)))
             copied += 1
