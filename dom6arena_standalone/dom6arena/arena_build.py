@@ -3877,7 +3877,8 @@ def _enemy_army(raw: bytes, enemy_cfg: dict,
             add(unit_type, count, where)
         if god is not None and god['where'] == where and god['name'] is None:
             god['name'] = dict(report.commanders).get(god['id'])
-        units = army[before:]
+        units = [s['type'] if isinstance(s, dict) else s
+                 for s in army[before:]]
         note = (f'  scout report province {prov}: {len(units)} units '
                 f'({sorted(set(units))})')
         if report.total is not None:
