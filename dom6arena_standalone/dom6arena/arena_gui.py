@@ -369,7 +369,7 @@ class ArenaGui:
         box.pack(fill='x', pady=3)
         ttk.Label(box, text='国家（从 trn 的伪神列表读取）',
                   font=('', 9, 'bold')).pack(anchor='w')
-        ttk.Label(box, text='选择这一栏要拷贝的国家；留空 = 自动识别。',
+        ttk.Label(box, text='选择这一栏要拷贝的国家；读取省份前必须选择。',
                   wraplength=500, justify='left',
                   foreground='#666').pack(anchor='w')
         row = ttk.Frame(box)
@@ -669,6 +669,12 @@ class ArenaGui:
         state = self.battle_state.get(section)
         if state is None:
             return
+        if not state['nation_map'].get(state['nation_var'].get()):
+            messagebox.showwarning(
+                '请选择国家',
+                f'请先在{state["label"]}的“国家”下拉框中选择国家，再读取省份。',
+                parent=self.root)
+            return
         try:
             provinces = _province_list(state['province_var'].get())
         except ValueError as exc:
@@ -712,9 +718,12 @@ class ArenaGui:
         state['loaded_province'] = province
         raw = b''
         reports = []
+        selected_nation = state['nation_var'].get()
         try:
             raw = self._load_trn_raw(section)
             self._refresh_nations(section, raw)
+            if selected_nation in state['nation_map']:
+                state['nation_var'].set(selected_nation)
             reports = trn_parse.battle_reports(raw, province)
         except Exception as exc:
             state['info'].set(f'读取战报失败：{exc}')

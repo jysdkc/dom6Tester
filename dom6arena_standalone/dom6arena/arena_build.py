@@ -6771,8 +6771,14 @@ def main(config_path: str | Path, attempts: int = 30) -> dict:
         for line in log.splitlines():
             s = line.strip()
             if any(k in s for k in ('has god', 'hostack', 'put turn data',
-                                    'Error', 'error', 'Något gick fel')):
+                                    'Error', 'error', 'Något gick fel',
+                                    'unit2com inconsistency')):
                 print(' ', s[:160])
+        if not log.strip():
+            raise RuntimeError(
+                f'{result["game"]}: the host produced no log; close other '
+                'Dominions 6 instances and check that the engine can start; '
+                'not retrying')
         if 'bad equip' in log.lower():
             # Recreating the arena just reproduces the same rejection, so
             # fail loudly instead of spinning through the retry loop.
@@ -6781,6 +6787,11 @@ def main(config_path: str | Path, attempts: int = 30) -> dict:
                 f'"bad equip" — a transplanted commander carries an item its '
                 f'slot cannot use; not retrying (copy one side, fewer '
                 f'provinces or a smaller battle)')
+        if 'unit2com inconsistency' in log.lower():
+            raise RuntimeError(
+                f'{result["game"]}: the host rejected inconsistent '
+                'commander/unit links ("unit2com inconsistency"); check the '
+                'configured nations and copied reports; not retrying')
         if 'hostack 1' in log:
             # The host rebuilt the designs from its own state and dropped part
             # of a copied bless; write the source design back into ftherlnd and
