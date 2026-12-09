@@ -697,12 +697,31 @@ class ArenaGui:
         save_dir = self._save_dir_for(section)
         if not save_dir.is_dir():
             raise FileNotFoundError(f'存档不存在：{save_dir}')
+        self._apply_source_mod_data(section)
         trn_path = arena_build._battle_observer_trn(
             save_dir, {'trn': self._value(section, 'battle_trn')})
         state['last_trn'] = trn_path.name
         trn_parse.set_map_provinces(trn_parse.map_provinces(save_dir))
         state['trn_raw'] = trn_path.read_bytes()
         return state['trn_raw']
+
+    def _apply_source_mod_data(self, section: str) -> None:
+        """Overlay the player side's mods before reading a .trn.
+
+        The battle report's unit block is desynchronised by the first monster
+        id the CSV export does not know, so a save that runs a mod (DomEnhanced,
+        Warhammer, ...) must have its unit table before the report is listed --
+        otherwise the province picker shows phantom armies.
+        """
+        cfg = {'mods': self.raw.get('mods') or [],
+               'debug_mod': self.raw.get('debug_mod')}
+        player = self._save_source(self.player_section)
+        player['trn'] = self._value(self.player_section, 'battle_trn')
+        cfg['player'] = player
+        enemy = self._save_source(section)
+        enemy['trn'] = self._value(section, 'battle_trn')
+        cfg['enemy'] = enemy
+        arena_build.apply_mod_data(cfg)
 
     def _on_province_selected(self, section: str) -> None:
         state = self.battle_state.get(section)

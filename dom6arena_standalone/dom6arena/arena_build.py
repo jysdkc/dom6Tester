@@ -36,7 +36,8 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = 'dom6arena'
 
-from . import blesses, config, gamedata, newgame, savecrc, saveedit, trn_parse
+from . import (blesses, config, gamedata, moddata, newgame, savecrc, saveedit,
+               trn_parse)
 
 XOR = 0x4F
 STRIDE = saveedit.UNIT_TABLE_STRIDE
@@ -985,26 +986,39 @@ T_ITEMS_END = 46
 
 
 def _item_max_from_mods(mods) -> int:
-    """Largest item id defined by the loaded mods (vanilla floor 529)."""
+    """Largest item id defined by the loaded mods (vanilla floor 529).
+
+    A mod named ``dir/file.dm`` is not necessarily shipped in
+    ``resources/mods``: workshop mods (e.g. ``3082462648/Sombre_Warhammer...``)
+    live under the Steam workshop folder, where the engine loads them from.
+    Looking only in the bundled folder left ``ITEM_MAX_ID`` at the vanilla
+    value, and ``_com_tail_ok`` then discarded every com record that carried a
+    mod item -- the commander was copied as a plain soldier.  ``_installed_mods``
+    already indexes both locations.
+    """
     root = config.RESOURCES_DIR / 'mods'
+    installed = _installed_mods()
     best = VANILLA_ITEM_MAX
     for mod in mods:
-        p = root / str(mod)
-        if not p.exists():
-            p = root / (str(mod) + '.dm')
-        if not p.exists():
-            continue
-        try:
-            with open(p, encoding='utf-8', errors='ignore') as fh:
-                for line in fh:
-                    s = line.strip()
-                    if s.startswith('#newitem ') or s.startswith('#selectitem '):
-                        try:
-                            best = max(best, int(s.split()[1]))
-                        except (IndexError, ValueError):
-                            pass
-        except OSError:
-            pass
+        name = Path(str(mod)).name
+        paths = list(installed.get(name, []))
+        paths += [root / str(mod), root / (str(mod) + '.dm')]
+        seen: set[Path] = set()
+        for p in paths:
+            if p in seen or not p.is_file():
+                continue
+            seen.add(p)
+            try:
+                with open(p, encoding='utf-8', errors='ignore') as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if s.startswith('#newitem ') or s.startswith('#selectitem '):
+                            try:
+                                best = max(best, int(s.split()[1]))
+                            except (IndexError, ValueError):
+                                pass
+            except OSError:
+                pass
     return best
 
 
@@ -1974,7 +1988,7 @@ def _has_commander_stats(unit) -> bool:
     nation's hero list already covers (``gamedata.unit_type_role``), so those
     do not need to decide anything here.
     """
-    return bool(any(unit.paths) or unit.startdom or unit.pathcost)
+    return bool(any(unit.paths) or unit.startdom or unit.pathcost or unit.magic)
 
 
 def _unit_role(unit_id: int) -> str:
@@ -2301,18 +2315,24 @@ def _cave_count(plane2: Path) -> int:
     return count
 
 
-def _enabled_mods() -> list[str]:
+def _enabled_mods(text: str | None = None) -> list[str]:
     """The ``.dm`` files of the engine's most recent run, in load order.
 
     ``log.txt`` accumulates every launch, so only the last contiguous block of
     ``Enabledmod`` lines (the engine prints one per mod it loaded) counts.
+    ``text`` is the log of the run that matters (``newgame.create`` returns
+    it); reading the file again could pick up a launch that happened in
+    between -- e.g. a game the user opened while the arena was being created
+    writes a modless block and makes a correct run look like a mismatch.
     """
-    path = config.log_path()
-    if not path.exists():
-        return []
+    if text is None:
+        path = config.log_path()
+        if not path.exists():
+            return []
+        text = path.read_text(encoding='utf-8', errors='replace')
     enabled: list[str] = []
     current: list[str] = []
-    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+    for line in text.splitlines():
         parts = line.split()
         if parts[:1] == ['Enabledmod'] and len(parts) > 1:
             current.append(parts[1])
@@ -2323,17 +2343,18 @@ def _enabled_mods() -> list[str]:
     return enabled
 
 
-def _check_mods(mods: list[str]) -> None:
+def _check_mods(mods: list[str], log: str | None = None) -> None:
     """Fail when the created game did not load exactly the configured mods.
 
     ``mods`` is the config's list (``dir/file.dm`` entries); the engine reads
     the same entries through ``-M`` and echoes each one it actually enabled.
     A wrong name or a broken folder makes the engine skip that mod silently,
     which would build the arena with units and nations the config does not
-    name, so the two lists are compared verbatim.
+    name, so the two lists are compared verbatim.  ``log`` is that launch's
+    log; without it the file is read again (see :func:`_enabled_mods`).
     """
     expected = [Path(mod).name for mod in mods]
-    enabled = _enabled_mods()
+    enabled = _enabled_mods(log)
     if enabled != expected:
         raise ValueError(
             f'the game enabled mods {enabled}, config asks for {expected}; '
@@ -2499,7 +2520,8 @@ def _mod_list(value) -> list[str]:
 
 
 def _resolve_mods(cfg: dict, save_dir: Path,
-                  player_cfg: dict | None = None) -> list[str]:
+                  player_cfg: dict | None = None,
+                  quiet: bool = False) -> list[str]:
     """The ``-M`` list for arena creation.
 
     The shipped one-age mod is always loaded (the arena map pins nation ids
@@ -2510,17 +2532,36 @@ def _resolve_mods(cfg: dict, save_dir: Path,
     mods = _mod_list(cfg.get('mods', []))
     if not mods:
         mods = _source_mods(save_dir, player_cfg)
-        print(f'mods from the player side of the source save: {mods}')
+        if not quiet:
+            print(f'mods from the player side of the source save: {mods}')
     chosen = Path(str(cfg.get('debug_mod') or DEBUG_MODS[0])).name
     if chosen not in DEBUG_MODS:
         raise ValueError(
             f'debug_mod must be one of {list(DEBUG_MODS)}, got '
             f'{cfg.get("debug_mod")!r}')
     kept = [m for m in mods if not _arena_managed_mod(m)]
-    if len(kept) != len(mods):
+    if len(kept) != len(mods) and not quiet:
         print('  one-age/debug mods replaced by the shipped OneAge_EAMALA '
               f'and {chosen}')
     return kept + [_one_age_entry(), chosen]
+
+
+def apply_mod_data(cfg: dict) -> None:
+    """Overlay the mod data of ``cfg``'s player-side source save.
+
+    Both the build and the GUI read .trn files that name monster ids from the
+    save's mods.  The GUI keeps one process alive while the user browses
+    provinces, so the overlay is cached by mod file and re-applied only when
+    the save or a mod file changes (``moddata.apply``).
+    """
+    player_cfg = cfg.get('player') or cfg.get('source') or {}
+    if not (str(player_cfg.get('save') or '').strip()
+            or str(player_cfg.get('path') or '').strip()):
+        moddata.reset()
+        return
+    save_dir = _source_dir({}, player_cfg)
+    mods = _resolve_mods(cfg, save_dir, player_cfg, quiet=True)
+    moddata.apply(mods, _installed_mods())
 
 
 # Vanilla nations that start under water (the one-age mods keep the ids).
@@ -2641,12 +2682,12 @@ def _ensure_arena(game: str, era: int, player_nation: gamedata.Nation,
     # most of it, so a table too small for both armies is retried with a
     # higher value (see main) purely to allocate more records.
     # --research 0: Very easy research, so Construction 1 completes quickly.
-    newgame.create(game, era,
-                   [(player_nation, _god_file_for(player_nation)),
-                    (enemy_nation, _god_file_for(enemy_nation))],
-                   mods=mods, indepstr=indepstr,
-                   extra_flags=['--eventrarity', '2', '--research', '0'])
-    _check_mods(mods)
+    log = newgame.create(game, era,
+                         [(player_nation, _god_file_for(player_nation)),
+                          (enemy_nation, _god_file_for(enemy_nation))],
+                         mods=mods, indepstr=indepstr,
+                         extra_flags=['--eventrarity', '2', '--research', '0'])
+    _check_mods(mods, log)
     if mods:
         print(f'  mods loaded as configured: {[Path(m).name for m in mods]}')
 
@@ -4636,6 +4677,10 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     mods = _resolve_mods(cfg, save_dir, player_cfg)
     global ITEM_MAX_ID
     ITEM_MAX_ID = _item_max_from_mods(mods)
+    # The save's own mods define monster ids the CSV export does not know and
+    # rework vanilla ones.  Overlay them before any .trn/.2h byte is read: an
+    # unknown id desynchronises the battle report's unit block.
+    moddata.apply(mods, _installed_mods())
     if enemy_dir is None and (enemy_cfg.get('trn') or '').strip():
         raise ValueError(
             'enemy.trn is set but enemy.save/enemy.path is empty and the .trn '
@@ -6029,6 +6074,13 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # Transplant those records as well; simply re-arming a blank com slot
     # would leave the copied commander without its source items.
     enemy_h2_cmdrs: list[tuple[int, str, int, list[int], bytes]] = []
+    # Squad bookkeeping shared with the pretender block below.  The commander
+    # loop fills these when it runs; a side that is only its god leaves the
+    # defaults, and the god still needs its own squad members re-stamped.
+    report_uid: dict[int, int] = {}
+    stamped: dict[int, list[int]] = {}
+    taken: set[int] = set()
+    max_squad = 0
     if enemy_report_records and scrubbed:
         slots_by_index = {i: off
                           for i, off in enumerate(e_used[1:1 + len(enemy_specs)])}
@@ -6310,9 +6362,10 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
 
     if enemy_god_com is not None:
         # The enemy god came from a battle report: its com record holds the
-        # battle-time equipment, carried gems, magic paths and script.  Keep
-        # the arena's forged god identity (name/squads) and take the whole
-        # tail, exactly like the player's god.
+        # battle-time equipment, carried gems, magic paths, script and the
+        # squads it led.  Keep the arena's forged god identity (name and unit
+        # id) and take the whole tail plus the source formation, exactly like
+        # the player's god.
         e_god_uid = (e_used[0] - base) // stride + 1
         found = _find_com(bytes(raw), base, stride, count, e_god_uid)
         if found is None:
@@ -6326,11 +6379,39 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         ref = struct.unpack_from('<I', tail, T_UIDREF)[0]
         if ref in arena_uid:
             struct.pack_into('<I', tail, T_UIDREF, arena_uid[ref])
+        # The copied troops were placed with no squad id, so the god's own
+        # formation only survives if its members are re-stamped here.  Without
+        # this the host detaches every unit the source god led (19 Minotaurs
+        # under Nagashiva lost their squad) even though the com record itself
+        # is present.
+        plan: list[tuple[int, list[int]]] = []
+        for sq in enemy_god_com.get('squads') or []:
+            members = [u for u in stamped.get(sq, [])
+                       if u in report_uid and report_uid[u] not in taken]
+            if not members:
+                continue
+            plan.append((sq, members))
+            for u in members:
+                taken.add(report_uid[u])
+        new_squads: list[int] = []
+        for source_sq, chosen in plan:
+            max_squad += 1
+            new_squads.append(max_squad)
+            for u in chosen:
+                struct.pack_into('<I', raw,
+                                 base + (report_uid[u] - 1) * stride + 28,
+                                 max_squad)
+        slots = (_squad_slots([(sid, members, source_sq)
+                               for sid, (source_sq, members)
+                               in zip(new_squads, plan)],
+                              enemy_god_com.get('slots') or [])
+                 if plan else [])
         com_splices.append((c_start, c_uidpos + COM_BODY,
-                            _com_record(comid, name, e_god_uid, [],
-                                        bytes(tail), keep_layout=False)))
+                            _com_record(comid, name, e_god_uid, slots,
+                                        bytes(tail), keep_layout=bool(plan))))
+        n_members = sum(len(members) for _, members in plan)
         print(f'  enemy pretender com record copied from the battle report '
-              f'("{name}")')
+              f'("{name}"): {len(slots)} squad(s), {n_members} unit(s)')
     elif enemy_god_paths is not None:
         # The enemy god keeps its forged com record; rewrite the ten path
         # bytes in its tail, in ftherlnd and in the enemy orders file.

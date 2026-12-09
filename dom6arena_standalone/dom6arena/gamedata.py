@@ -37,6 +37,7 @@ class Unit:
     fixedname: str = ""
     immobile: bool = False
     mount: int = 0
+    magic: bool = False          # ``#custommagic`` in a mod (random paths)
 
 
 @dataclass(frozen=True)

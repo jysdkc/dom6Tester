@@ -14,7 +14,7 @@
     "pretender": {},
     "_pretender说明": "己方伪神通常不用配，会自动拷贝到首都，但有时后神没醒拷贝不了，就按照模板手动指定一下",
     "provinces": [
-      268
+      92
     ],
     "_provinces说明": "这个是完全拷贝己方xx省的全部单位，装备，脚本。可以多省份，包括被压的城",
     "start_province": 1,
@@ -23,24 +23,26 @@
     "_target_province说明": "target_province 默认与 start_province 相同，不同则复制的单位放在 target_province。有时候要测试水国的陆上部队，放首都会死。",
     "extra_units": [],
     "_extra_units说明": "这个是配地图上不存在的单位，就按照模板配，不填path就用原生的path。因为有gor的情况，as_commander还是要配",
-    "save": "Only1SunInTheSky",
-    "nation": 18,
+    "save": "MakeDEGreatAgain",
+    "nation": 51,
     "_battle_report_picks": [
       {
         "kind": "own",
-        "province": 268,
+        "province": 92,
         "copy": "own",
-        "nation": 18
+        "nation": 51
       }
     ],
     "_picks_ui": true,
-    "battle_province": 268,
-    "battle_timing": "before",
-    "battle_trn": "early_ubar.trn",
+    "battle_province": 92,
+    "battle_timing": "after",
+    "battle_trn": "mid_phlegra.trn",
     "incarnate_bless": "active",
     "path": "",
-    "trn": "early_ubar.trn",
-    "timing": "before"
+    "trn": "mid_phlegra.trn",
+    "timing": "after",
+    "battle_report": 0,
+    "battle_side": "defender"
   },
   "enemy": {
     "pretender": {},
@@ -50,29 +52,36 @@
     "target_province": 2,
     "_target_province说明": "target_province 默认与 start_province 相同，不同则复制的单位放在 target_province。有时候要测试水国的陆上部队，放首都会死。",
     "provinces": [
-      367
+      342
     ],
     "_provinces说明": "敌人省份可以填多个省的，如果省份中有战报需要在互动中选择拷贝哪个。战报里若出现伪神单位（包括中立泰坦）就会按照原生模板设为敌方伪神。测试过了压城的侦察报告没有问题。",
     "extra_units": [],
     "_extra_units说明": "填magic_paths就强制为将领。注意因为测试存档必须host一回合，配置horror有概率跑掉",
-    "nation": 57,
+    "nation": 69,
     "_battle_report_picks": [
       {
-        "kind": "scout",
-        "province": 367,
-        "copy": "scout",
-        "nation": 57
+        "kind": "battle",
+        "province": 342,
+        "attacker": 69,
+        "defender": 80,
+        "copy": "attacker",
+        "seq": 0,
+        "timing": {
+          "69": "before"
+        }
       }
     ],
     "_picks_ui": true,
-    "battle_province": 367,
-    "battle_timing": "after",
-    "battle_trn": "early_ubar.trn",
+    "battle_province": 342,
+    "battle_timing": "before",
+    "battle_trn": "mid_phlegra.trn",
     "incarnate_bless": "active",
-    "save": "Only1SunInTheSky",
+    "save": "MakeDEGreatAgain",
     "path": "",
-    "trn": "early_ubar.trn",
-    "timing": "after"
+    "trn": "mid_phlegra.trn",
+    "timing": "before",
+    "battle_report": 0,
+    "battle_side": "attacker"
   },
   "mods": [],
   "_mods说明": "留空则自动读取源存档的 mod 列表（调试 mod、OneAge 系列除外）；填了就按填的来。内置 OneAge_EAMALA 始终加载，存档里名字含 OneAge 的 mod 会被它替换",
