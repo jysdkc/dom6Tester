@@ -6,10 +6,10 @@
 使用测试工具会在dom6存档目录创建一个名为"xxx_Arena"的存档用于测试，创建一个名为"xxx_campaign"的目录用于按回合备份你测试的trn文件
 
 
-目前仅支持 Windows, 需要本机已安装 Dominions 6. 主要测试过原版, 尚未测试 DE 战锤.
+目前仅支持 Windows, 需要本机已安装 Dominions 6。
 
 
-工具会加载左边存档的mod
+工具会加载左边国家存档的mod，支持de 战锤 spark等
  
 
 ## 下载文件
