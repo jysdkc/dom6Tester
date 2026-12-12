@@ -140,11 +140,15 @@ def create_game(arena: ResolvedArena, extra_flags: list[str] | None = None,
     if log_file.exists():
         log_file.unlink()
 
+    flags = list(extra_flags or [])
+    if '--research' not in flags:
+        # Arena games always use very easy research (the engine's 0..4 scale).
+        flags[:0] = ['--research', '0']
     args = [
         _exe(), "--newgame", arena.game, "--mapfile", f"{arena.game}.map",
         "--era", str(arena.era), "--startprov", "1", "--indepstr", "0",
         "--magicsites", "0", "--conqall", *HOST_FLAGS, "-d",
-    ] + (extra_flags or [])
+    ] + flags
     process = subprocess.Popen(args, cwd=str(config.game_dir()))
     deadline = time.time() + timeout
     while time.time() < deadline and process.poll() is None:

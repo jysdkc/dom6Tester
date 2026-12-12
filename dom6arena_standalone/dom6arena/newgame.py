@@ -468,7 +468,8 @@ def create(game: str, era: int, sides: list[tuple[gamedata.Nation, Path]],
     by the legality check. ``extra_flags`` are appended to the ``--newgame``
     command line (e.g. ``--eventrarity 2`` to keep random events rare).
     ``--conqall`` is always passed, so every created game uses the
-    conquer-all victory condition.
+    conquer-all victory condition, and ``--research 0`` (very easy) unless
+    ``extra_flags`` names ``--research`` itself.
     ``mods`` enables mods (``dir/file.dm`` entries) instead of ``--nomods``.
     ``indepstr`` sets the independent strength: a higher value means larger
     garrisons and thus a larger unit table in ftherlnd.
@@ -496,6 +497,11 @@ def create(game: str, era: int, sides: list[tuple[gamedata.Nation, Path]],
         choices.append(candidates)
 
     combinations = list(itertools.product(*choices))[:8]
+    flags = list(extra_flags or [])
+    if '--research' not in flags:
+        # Every arena starts at very easy research (the engine's 0..4 scale,
+        # default 2): Construction 1 then completes in the first turns.
+        flags[:0] = ['--research', '0']
     last_log = ""
     for combo in combinations:
         sources = {f"{nation.file_name_base}.2h": source
@@ -523,7 +529,7 @@ def create(game: str, era: int, sides: list[tuple[gamedata.Nation, Path]],
                 _exe(), "--newgame", game, "--mapfile", f"{game}.map",
                 "--era", str(era), "--startprov", "1", "--indepstr", str(indepstr),
                 "--magicsites", "0", "--conqall", *NEWGAME_FLAGS, "-d",
-                *config.mod_flags(mods), *(extra_flags or []), "-d",
+                *config.mod_flags(mods), *flags, "-d",
             ]
             log = _run(args, timeout)
             last_log = log
